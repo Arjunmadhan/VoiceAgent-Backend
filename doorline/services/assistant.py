@@ -498,8 +498,13 @@ class ConversationPin(BaseModel):
 def mount(app, customer, query, available_slots):
     @app.get("/chat/conversations")
     def conversations(user=Depends(customer)):
-        return query("""select id,title,pinned from conversations where customer=%s
-                        order by pinned desc,updated_at desc,id desc""", (user["phone"],))
+        return query("""
+            select c.id,c.title,c.pinned
+            from conversations c
+            where c.customer=%s
+              and exists (select 1 from messages m where m.conversation_id=c.id)
+            order by c.pinned desc,c.updated_at desc,c.id desc
+        """, (user["phone"],))
 
     @app.post("/chat/conversations", status_code=201)
     def create_conversation(user=Depends(customer)):
