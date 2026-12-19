@@ -199,6 +199,12 @@ LOCATION_QUESTION = re.compile(
     r"enga(?:e)?\s+(?:iruk\w*|ull\w*))|(?:எந்த\s+(?:இடம்|பகுதி)|எங்கே|முகவரி)",
     re.IGNORECASE,
 )
+FLOOR_REQUEST = re.compile(
+    r"\b(?:(?P<ground>ground)|(?P<ordinal>\d{1,3})(?:st|nd|rd|th)?)\s*[- ]?floor\b|"
+    r"\bfloor\s+(?P<number>\d{1,3})\b",
+    re.IGNORECASE,
+)
+LIFT_REQUIREMENT = re.compile(r"\b(?:with|must have)\s+(?:(?:a|an)\s+)?(?:lift|elevator)\b", re.IGNORECASE)
 POSITION_REFERENCE = re.compile(r"\b(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\b|(?:முதல்|இரண்டாவது|மூன்றாவது)", re.IGNORECASE)
 
 
@@ -232,7 +238,10 @@ def save_chat(query, phone, turn, message, reply, conversation_id=None):
 
 def default_system_instruction():
     instruction = RULES + (
-        "\nA new request to list homes in a named location starts a fresh search. Call search_properties immediately. "
+        "\nUse the saved floor numbers, apartment name, address and lift availability for property answers. "
+        "A floor number of 0 is ground floor. If lift availability is missing, say it has not been confirmed. "
+        "For searches requiring a floor or lift, use the dedicated search filters. "
+        "A new request to list homes in a named location starts a fresh search. Call search_properties immediately. "
         "Search both rent and sale when the new request gives no market. Leave old budget, BHK and locality out "
         "unless requested again or explicitly retained. When switching between renting and buying, keep the location "
         "and reset the old price and BHK unless requested again. Describe only the applied_filters from the tool. "
@@ -328,13 +337,22 @@ def build_reply(query, available_slots, phone, turn, message, selected=None, pro
     location_followup = (active is not None and not price_discovery and LOCATION_QUESTION.search(message)
                          and not POSITION_REFERENCE.search(message))
 
+    floor_match = FLOOR_REQUEST.search(message)
+    wants_lift = bool(LIFT_REQUIREMENT.search(message))
+    requested_floor = None
+    if floor_match:
+        requested_floor = int(floor_match["ordinal"] or floor_match["number"] or 0)
+
     def search_properties(city: str = "", locality: str = "", market: str = "", max_price: int | None = None,
                           bhk: int | None = None, preferences: str = "", keywords: list[str] | None = None,
-                          property_type: Literal["any", "land", "home"] = "any", negotiable_only: bool = False) -> str:
+                          property_type: Literal["any", "land", "home"] = "any", negotiable_only: bool = False,
+                          floor: int | None = None, lift_required: bool = False) -> str:
         """Search listings by strict city, locality, rent or sale, maximum INR price and BHK. Use preferences
         for optional needs such as a quiet home office and keywords for short amenity names. Set
         property_type to land for vacant plots and home for houses or apartments. Set negotiable_only
-        only when the customer requires a negotiable asking price."""
+        only when the customer requires a negotiable asking price. Set floor to the requested floor number
+        (0 for ground floor) and lift_required when the customer wants a property with a lift or elevator.
+        Use property_details for lift or floor questions about a specific result. Never assume a lift is available."""
         nonlocal searched
         searched = True
         named_city = city.strip() and re.search(rf"(?<!\w){re.escape(city.strip())}(?!\w)", message, re.IGNORECASE)
@@ -359,22 +377,31 @@ def build_reply(query, available_slots, phone, turn, message, selected=None, pro
         elif rental_home:
             property_type = "home"
         if property_type == "land":
-            bhk = None
+            bhk, floor, lift_required = None, None, False
+        else:
+            floor = requested_floor if requested_floor is not None else floor
+            lift_required = lift_required or wants_lift
+            if floor is not None or lift_required:
+                property_type = "home"
         ranking, rows = search_listings(turn, city=city, locality=locality, market=market,
                                        max_price=max_price, bhk=bhk, preferences=preferences, keywords=keywords,
                                      allow_embedding=provider is None or provider.name == "gemini",
-                                     property_type=property_type, negotiable_only=negotiable_only)
+                                     property_type=property_type, negotiable_only=negotiable_only,
+                                     floor=floor, lift_required=lift_required)
         for row in rows:
             cards[row["id"]] = row
         return json.dumps({"ranking": ranking, "listings": rows, "applied_filters": {
             "city": city, "locality": locality, "market": market, "max_price": max_price, "bhk": bhk, "property_type": property_type, "negotiable_only": negotiable_only,
+            "floor": floor, "lift_required": lift_required,
         }}, ensure_ascii=False)
 
     def find_available_prices(city: str = "", locality: str = "", market: str = "", bhk: int | None = None,
                               max_price: int | None = None,
-                              property_type: Literal["any", "land", "home"] = "any", negotiable_only: bool = False) -> str:
+                              property_type: Literal["any", "land", "home"] = "any", negotiable_only: bool = False,
+                              floor: int | None = None, lift_required: bool = False) -> str:
         """Find the cheapest published properties for price discovery. Carry forward location, buy or rent and BHK.
-        Only set max_price if the latest message explicitly asks to keep a price cap."""
+        Only set max_price if the latest message explicitly asks to keep a price cap.
+        Use floor (0 for ground floor) and lift_required for any requested floor and lift constraints."""
         if not city.strip() and not locality.strip():
             return json.dumps({"needs_location": True, "listings": []})
         nonlocal searched
@@ -383,10 +410,18 @@ def build_reply(query, available_slots, phone, turn, message, selected=None, pro
             property_type = "land"
         elif rental_home:
             property_type = "home"
+        if property_type == "land":
+            floor, lift_required = None, False
+        else:
+            floor = requested_floor if requested_floor is not None else floor
+            lift_required = lift_required or wants_lift
+            if floor is not None or lift_required:
+                property_type = "home"
         rows = listings_by_lowest_price(city=city, locality=locality, market=requested_market or market,
                                         bhk=None if property_type == "land" else bhk,
                                         max_price=None if price_discovery else max_price,
-                                        property_type=property_type, negotiable_only=negotiable_only)
+                                        property_type=property_type, negotiable_only=negotiable_only,
+                                        floor=floor, lift_required=lift_required)
         for row in rows:
             cards[row["id"]] = row
         return json.dumps({"ranking": "lowest_price", "listings": rows}, ensure_ascii=False)

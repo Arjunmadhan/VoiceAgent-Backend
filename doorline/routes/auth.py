@@ -85,7 +85,13 @@ def require_verified_phone(phone, code):
 def send(data: PhoneRequest):
     send_code(data.phone)
     development_code = AuthSettings.from_environment().development_code
-    return {"sent": True, "development_code_length": len(development_code) if development_code else None}
+    if development_code is None:
+        return {"sent": True, "development_code_length": None}
+    return {
+        "sent": True,
+        "development_code_length": len(development_code),
+        "development_code_is_zero": all(digit == "0" for digit in development_code),
+    }
 
 
 @router.post("/auth/register")

@@ -1,5 +1,5 @@
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
@@ -21,7 +21,7 @@ class Listing(BaseModel):
     title: str = Field(min_length=3, max_length=120)
     city: str = Field(min_length=2, max_length=80)
     locality: str = Field(min_length=2, max_length=80)
-    address: str = Field(min_length=3, max_length=300)
+    address: str = Field(min_length=3, max_length=1000)
     market: str = Field(pattern="^(rent|sale)$")
     property_type: Literal["home", "land"] | None = None
     price: int = Field(gt=0)
@@ -29,6 +29,9 @@ class Listing(BaseModel):
     home_style: Literal["apartment", "independent_house", "villa", "duplex"] | None = None
     furnishing: Literal["unfurnished", "semi_furnished", "fully_furnished"] | None = None
     parking: Literal["none", "two_wheeler", "car", "both"] | None = None
+    apartment_name: str | None = Field(None, max_length=120)
+    floors: list[Annotated[int, Field(ge=0, le=999)]] = Field(default_factory=list, max_length=30)
+    lift_available: bool | None = None
     available_from: date | None = None
     monthly_maintenance: int | None = Field(None, ge=0)
     minimum_lease_months: int | None = Field(None, ge=1, le=120)
@@ -52,14 +55,19 @@ class Listing(BaseModel):
     def check_property_type(self):
         if self.property_type == "land" and (self.market != "sale" or self.bhk != 0):
             raise ValueError("Land listings must be for sale and have no bedrooms.")
+        if self.property_type != "land" and self.home_style == "apartment":
+            if not self.apartment_name or not self.apartment_name.strip():
+                raise ValueError("Enter the apartment name.")
         return self
 
     def listing_details(self):
         details = self.model_dump(mode="json", exclude={"published"})
         if self.property_type == "land":
-            for field in ("home_style", "furnishing", "parking"):
+            for field in ("home_style", "furnishing", "parking", "apartment_name", "floors", "lift_available"):
                 details.pop(field)
         else:
+            details["floors"] = sorted(set(self.floors))
+            details["apartment_name"] = self.apartment_name.strip() if self.home_style == "apartment" and self.apartment_name else None
             for field in ("plot_use", "plot_dimensions", "road_width_ft", "approval_details"):
                 details.pop(field)
         if self.market != "rent":

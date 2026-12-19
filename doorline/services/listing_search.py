@@ -27,6 +27,8 @@ FILTERS = """published
          coalesce(details->>'property_type',
                   case when (details->>'bhk')::integer = 0 then 'land' else 'home' end))
     and (%(negotiable_only)s is false or details->>'price_negotiable' = 'true')
+    and (%(floor)s::integer is null or details->'floors' @> jsonb_build_array(%(floor)s::integer))
+    and (%(lift_required)s is false or details->>'lift_available' = 'true')
     and (%(bhk)s::integer is null or (details->>'bhk')::integer = %(bhk)s)"""
 
 KEYWORD_RANK = """to_tsvector('simple', search_text) @@ websearch_to_tsquery('simple', %(keywords)s)"""
@@ -119,7 +121,7 @@ def index_listing(listing_id):
     return "indexed" if updated else "unchanged"
 
 
-def listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only):
+def listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only, floor=None, lift_required=False):
     city, locality, market = city.strip(), locality.strip(), market.strip().lower()
     return {
         "city": city,
@@ -129,22 +131,28 @@ def listing_filter_params(city, locality, market, max_price, bhk, property_type,
         "market": market,
         "max_price": max_price,
         "bhk": bhk,
+        "floor": floor,
+        "lift_required": lift_required,
         "property_type": property_type,
         "negotiable_only": negotiable_only,
         "result_limit": RESULT_LIMIT,
     }
 
 
-def listings_by_lowest_price(city="", locality="", market="", bhk=None, max_price=None, property_type="any", negotiable_only=False):
-    params = listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only)
+def listings_by_lowest_price(city="", locality="", market="", bhk=None, max_price=None, property_type="any", negotiable_only=False,
+                            floor=None, lift_required=False):
+    params = listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only,
+                                   floor, lift_required)
     return query(f"""select id, details from listings where {FILTERS}
                      order by (details->>'price')::bigint asc, id desc limit %(result_limit)s""", params)
 
 
 def search_listings(turn, city="", locality="", market="", max_price=None, bhk=None, preferences="", keywords=None,
-                    allow_embedding=True, property_type="any", negotiable_only=False):
+                    allow_embedding=True, property_type="any", negotiable_only=False,
+                            floor=None, lift_required=False):
     preferences = preferences.strip()
-    params = listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only)
+    params = listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only,
+                                   floor, lift_required)
     if not preferences and not keywords:
         rows = query(f"select id,details from listings where {FILTERS} order by id desc limit %(result_limit)s", params)
         return "filters", rows

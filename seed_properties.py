@@ -23,6 +23,14 @@ LOCATIONS = (
     ("Tiruchirappalli", ("Thillai Nagar", "Srirangam", "Woraiyur", "KK Nagar", "Cantonment", "Panjappur"), "Trichy, திருச்சி"),
     ("Salem", ("Fairlands", "Alagapuram", "Hasthampatti", "Suramangalam", "Ammapet", "Kannankurichi"), "சேலம்"),
 )
+HOME_DETAILS = (
+    ("apartment", [3], True),
+    ("independent_house", [2, 3], False),
+    ("duplex", [0, 1], False),
+    ("independent_house", [0, 1], False),
+    ("villa", [0, 1], False),
+)
+
 PROPERTY_TYPES = (
     ("rent", "1 BHK apartment", 1, 8500, 650, "Lift, two-wheeler parking"),
     ("rent", "2 BHK independent house", 2, 12000, 950, "Covered parking, balcony"),
@@ -38,11 +46,24 @@ def sample_properties():
         for property_index, (market, label, bhk, base_price, area, amenities) in enumerate(PROPERTY_TYPES):
             locality = localities[property_index]
             price = base_price + city_index * (1400 if market == "rent" else 350000)
+            home_style, floors, lift = HOME_DETAILS[property_index] if bhk else (None, [], None)
+            legacy_title = f"{label} in {locality}"
+            demo_address = f"Demo Site {property_index + 1}, {locality}, {city}"
+            if city == "Madurai" and home_style == "villa":
+                label, home_style, floors, lift = "3 BHK apartment", "apartment", [3], True
+                amenities = "Lift, covered parking"
+            apartment_name = f"{locality} Heights" if home_style == "apartment" else None
+            address = f"Demo Flat 3A, {apartment_name}, {locality}, {city}" if apartment_name else demo_address
             listing = Listing(
                 title=f"{label} in {locality}",
                 city=city,
                 locality=locality,
-                address=f"Demo Site {property_index + 1}, {locality}, {city}",
+                address=address,
+                property_type="home" if bhk else "land",
+                home_style=home_style,
+                apartment_name=apartment_name,
+                floors=floors,
+                lift_available=lift,
                 market=market,
                 price=price,
                 bhk=bhk,
@@ -53,7 +74,7 @@ def sample_properties():
                 description=f"Sample listing. {label} {'for rent' if market == 'rent' else 'for sale'} in {locality}, {city}.",
                 aliases=aliases,
             )
-            yield f"kavin-demo-{city_index + 1}-{property_index + 1}", listing.model_dump(exclude={"published"})
+            yield f"kavin-demo-{city_index + 1}-{property_index + 1}", listing.listing_details(), legacy_title, demo_address
 
 
 def demo_media():
@@ -84,17 +105,18 @@ def seed_properties():
             raise SystemExit("This number belongs to a different account role. Use a seller account for this seed.")
 
         created = 0
+        updated = 0
         slots_created = 0
         media_created = 0
         now = datetime.now(INDIA_TIME)
         tomorrow = now.date() + timedelta(days=1)
         listing_ids = []
-        for seed_key, details in sample_properties():
+        for seed_key, details, legacy_title, legacy_address in sample_properties():
             listing = db.execute(
                 """select id,details from listings where owner=%s and
                    (details->>'seed_key'=%s or (details->>'title'=%s and details->>'address'=%s))
                    order by id limit 1 for update""",
-                (OWNER_PHONE, seed_key, details["title"], details["address"]),
+                (OWNER_PHONE, seed_key, legacy_title, legacy_address),
             ).fetchone()
             if listing is None:
                 listing = db.execute(
@@ -104,6 +126,29 @@ def seed_properties():
                 created += 1
             listing_ids.append(listing["id"])
             saved_details = listing["details"]
+            refreshed = {**saved_details, "seed_key": seed_key}
+            if refreshed.get("property_type") is None:
+                refreshed["property_type"] = details["property_type"]
+            if refreshed["property_type"] == details["property_type"] == "home":
+                if refreshed.get("home_style") is None:
+                    refreshed["home_style"] = details["home_style"]
+                if refreshed["home_style"] == details["home_style"]:
+                    for field in ("apartment_name", "floors", "lift_available"):
+                        if refreshed.get(field) in (None, "", []):
+                            refreshed[field] = details[field]
+                    if refreshed.get("address") == legacy_address:
+                        refreshed["address"] = details["address"]
+                    if legacy_title != details["title"] and refreshed.get("title") == legacy_title:
+                        refreshed["title"] = details["title"]
+                        if refreshed.get("amenities") == "Garden, covered parking":
+                            refreshed["amenities"] = details["amenities"]
+                        old_description = f"Sample listing. 3 BHK villa for sale in {details['locality']}, {details['city']}."
+                        if refreshed.get("description") == old_description:
+                            refreshed["description"] = details["description"]
+            if refreshed != saved_details:
+                db.execute("update listings set details=%s where id=%s", (Jsonb(refreshed), listing["id"]))
+                updated += 1
+            saved_details = refreshed
             if not saved_details.get("media") and not saved_details.get("photo"):
                 category = "land" if saved_details["bhk"] == 0 else saved_details["market"]
                 uploads = media_by_category[category]
@@ -120,7 +165,7 @@ def seed_properties():
                                  select %s, unnest(%s::timestamptz[])
                                  on conflict do nothing returning id""", (listing["id"], starts)).fetchall()
             slots_created += len(rows)
-    return created, listing_ids, slots_created, media_created
+    return created, updated, listing_ids, slots_created, media_created
 
 
 def main():
@@ -130,8 +175,8 @@ def main():
     if os.getenv("APP_ENV", "").strip().lower() != "development":
         raise SystemExit("Set APP_ENV=development before running this seed.")
     with database_pool():
-        created, listing_ids, slots_created, media_created = seed_properties()
-        print(f"Created {created} listings for Kavin. Skipped {len(listing_ids) - created} existing listings.")
+        created, updated, listing_ids, slots_created, media_created = seed_properties()
+        print(f"Created {created} listings and updated {updated} existing listings for Kavin.")
         print(f"Added {slots_created} upcoming viewing times.")
         print(f"Added {media_created} demo media files.")
         if args.index:
