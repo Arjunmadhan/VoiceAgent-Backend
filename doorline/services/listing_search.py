@@ -19,8 +19,12 @@ RESULT_LIMIT = 8
 FUSION_CONSTANT = 60
 
 FILTERS = """published
-    and (%(city)s = '' or details->>'city' ilike %(city_match)s or coalesce(details->>'aliases','') ilike %(city_match)s)
-    and (%(locality)s = '' or details->>'locality' ilike %(locality_match)s or coalesce(details->>'aliases','') ilike %(locality_match)s)
+    and (%(city)s = '' or lower(details->>'city') = lower(%(city)s)
+         or (not %(strict_city)s and (details->>'city' ilike %(city_match)s
+             or coalesce(details->>'aliases','') ilike %(city_match)s)))
+    and (%(locality)s = '' or lower(details->>'locality') = lower(%(locality)s)
+         or (not %(strict_city)s and (details->>'locality' ilike %(locality_match)s
+             or coalesce(details->>'aliases','') ilike %(locality_match)s)))
     and (%(market)s = '' or details->>'market' = %(market)s)
     and (%(max_price)s::bigint is null or (details->>'price')::bigint <= %(max_price)s)
     and (%(property_type)s = 'any' or %(property_type)s =
@@ -121,10 +125,25 @@ def index_listing(listing_id):
     return "indexed" if updated else "unchanged"
 
 
-def listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only, floor=None, lift_required=False):
+def resolve_listing_city(query_db, city):
+    rows = query_db("""select distinct lower(details->>'city') as city_key,
+                              min(details->>'city') over (partition by lower(details->>'city')) as city,
+                              lower(details->>'city') = lower(%s) as exact
+                       from listings
+                       where published and coalesce(details->>'city', '') <> ''
+                         and (lower(details->>'city') = lower(%s) or exists (
+                             select 1 from unnest(string_to_array(coalesce(details->>'aliases',''), ',')) as alias(name)
+                             where lower(btrim(alias.name)) = lower(%s)
+                         ))
+                       order by exact desc, city limit 8""", (city, city, city))
+    return [rows[0]["city"]] if rows and rows[0]["exact"] else [row["city"] for row in rows]
+
+
+def listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only, floor=None, lift_required=False, strict_city=False):
     city, locality, market = city.strip(), locality.strip(), market.strip().lower()
     return {
         "city": city,
+        "strict_city": strict_city,
         "city_match": pattern(city),
         "locality": locality,
         "locality_match": pattern(locality),
@@ -140,19 +159,19 @@ def listing_filter_params(city, locality, market, max_price, bhk, property_type,
 
 
 def listings_by_lowest_price(city="", locality="", market="", bhk=None, max_price=None, property_type="any", negotiable_only=False,
-                            floor=None, lift_required=False):
+                            floor=None, lift_required=False, strict_city=False):
     params = listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only,
-                                   floor, lift_required)
+                                   floor, lift_required, strict_city)
     return query(f"""select id, details from listings where {FILTERS}
                      order by (details->>'price')::bigint asc, id desc limit %(result_limit)s""", params)
 
 
 def search_listings(turn, city="", locality="", market="", max_price=None, bhk=None, preferences="", keywords=None,
                     allow_embedding=True, property_type="any", negotiable_only=False,
-                            floor=None, lift_required=False):
+                            floor=None, lift_required=False, strict_city=False):
     preferences = preferences.strip()
     params = listing_filter_params(city, locality, market, max_price, bhk, property_type, negotiable_only,
-                                   floor, lift_required)
+                                   floor, lift_required, strict_city)
     if not preferences and not keywords:
         rows = query(f"select id,details from listings where {FILTERS} order by id desc limit %(result_limit)s", params)
         return "filters", rows

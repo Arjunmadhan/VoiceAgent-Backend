@@ -84,15 +84,15 @@ Temperature controls how much the model varies its generated response. The lower
 | Speech to text | `saaras:v4` | The backend sends the recording to Sarvam's speech-to-text endpoint in code-mixed transcription mode |
 | Text to speech | `bulbul:v3` with speaker `shubh` | The backend sends the reply and target language to Sarvam's text-to-speech endpoint when the full voice reply flow uses Sarvam |
 
-The buyer's browser uses `POST /voice/transcribe` for dictation. The transcript becomes a text message that can be reviewed before sending. The separate `POST /voice/reply` endpoint supports a spoken answer. It runs transcription, chat, and speech generation with one provider per completed attempt. If a provider attempt fails, the endpoint can retry the recording through the other configured provider. Sarvam voice uses the SQL and keyword search paths.
+The buyer's browser uses `POST /voice/transcribe` for dictation. The transcript becomes a text message that can be reviewed before sending. The separate `POST /voice/reply` endpoint supports a spoken answer. It runs transcription, chat, and speech generation with one provider per completed attempt. If a provider attempt fails, the endpoint can retry the recording through the other configured provider. Property search can use Gemini embeddings when a Gemini key is configured, including when Sarvam generates the reply.
 
 ## Property search algorithm
 
 [listing_search.py](doorline/services/listing_search.py) implements filtered hybrid retrieval.
 
-1. **Interpret the request.** The assistant identifies hard constraints such as city, locality, rental or sale intent, home or land, budget, BHK, and a negotiable price requirement. It also passes optional preferences such as covered parking.
+1. **Interpret the request.** The chat model extracts structured filters, soft preferences, and reply language from the latest message. The backend resolves the requested city against published city names and stored aliases. An ambiguous match produces a clarification.
 2. **Filter eligible listings.** PostgreSQL applies the hard constraints to published listings. For example, a request for Chennai land for sale excludes houses and rentals before ranking begins. A filter-only query skips embeddings and returns up to eight eligible listings, newest first. Price discovery can use a separate lowest-price query.
-3. **Rank keyword matches.** PostgreSQL builds a `tsvector` from listing title, description, amenities, and facing. It ranks matching terms with `ts_rank_cd`.
+3. **Rank keyword matches.** PostgreSQL builds a `tsvector` from listing text and structured details such as location, apartment name, floor, lift, and parking. It ranks matching terms with `ts_rank_cd`.
 4. **Rank semantic matches.** When a soft preference is available and the embedding path is enabled, Gemini Embedding 2 produces a 768-dimensional query vector. pgvector compares it with current listing vectors using cosine distance.
 5. **Combine rankings.** Each ranking contributes up to 20 candidates. Reciprocal rank fusion sums `1 / (60 + rank)` across the available rankings. The final query returns up to eight eligible listings. Keyword ranking remains available if embeddings cannot be used.
 
